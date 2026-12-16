@@ -60,7 +60,7 @@ export const getOrder = (id: string) => orNull(trading<Order>(`/v2/orders/${id}`
 export const getOrderByClientId = (id: string) =>
   orNull(trading<Order>(`/v2/orders:by_client_order_id?client_order_id=${encodeURIComponent(id)}`));
 export const getAsset = (symbol: string) =>
-  orNull(trading<{ class: string; exchange: string; status: string; tradable: boolean }>(`/v2/assets/${symbol}`));
+  orNull(trading<{ name?: string; class: string; exchange: string; status: string; tradable: boolean }>(`/v2/assets/${symbol}`));
 
 /**
  * The only place an order can be created: whole shares, simple market order, for the day.
@@ -96,7 +96,7 @@ export interface Article {
   symbols: string[]; created_at: string; updated_at: string;
 }
 
-export async function getNews(start: Date, end: Date, maxPages = 8): Promise<Article[]> {
+export async function getNews(start: Date, end: Date, maxPages = 20): Promise<Article[]> {
   const all: Article[] = [];
   let token: string | null = null;
   for (let i = 0; i < maxPages; i++) {
@@ -113,8 +113,13 @@ export async function getNews(start: Date, end: Date, maxPages = 8): Promise<Art
   return all;
 }
 
-interface Snap { latestTrade?: { p: number; t: string }; dailyBar?: { c: number; t: string }; prevDailyBar?: { c: number; t: string } }
-export interface Price { price: number; changePct: number | null }
+interface Bar { c: number; t: string; v?: number }
+interface Snap { latestTrade?: { p: number; t: string }; dailyBar?: Bar; prevDailyBar?: Bar }
+export interface Price { price: number; changePct: number | null; dailyDollars: number }
+
+/** IEX is one exchange with roughly 2.5% of US trading, so its volume is scaled up when it is all we have. */
+const IEX_SHARE = 0.025;
+const busiestDay = (s?: Snap | null) => Math.max(...[s?.dailyBar, s?.prevDailyBar].map((b) => (b?.v ?? 0) * (b?.c ?? 0)));
 
 /** Latest prices. Uses whichever of Alpaca's two free feeds has the more recent trade. */
 export async function getPrices(symbols: string[], today: string): Promise<Map<string, Price>> {
@@ -125,6 +130,7 @@ export async function getPrices(symbols: string[], today: string): Promise<Map<s
       ["iex", "delayed_sip"].map((f) => data<Record<string, Snap | null>>(`/v2/stocks/snapshots?symbols=${list}&feed=${f}`)),
     );
     const feeds = got.filter((g) => g.status === "fulfilled").map((g) => g.value);
+    const [iex, full] = got.map((g) => (g.status === "fulfilled" ? g.value : null));
     if (!feeds.length) throw (got[0] as PromiseRejectedResult).reason;
     for (const s of symbols.slice(i, i + 100)) {
       const snaps = feeds.map((f) => f[s]).filter((x): x is Snap => !!x?.latestTrade?.p);
@@ -134,7 +140,10 @@ export async function getPrices(symbols: string[], today: string): Promise<Map<s
       // Before the open, the newest daily bar is still yesterday's, so it is the "previous close".
       const isTodayBar = best.dailyBar?.t?.slice(0, 10) === today;
       const prev = isTodayBar ? best.prevDailyBar?.c : best.dailyBar?.c;
-      out.set(s, { price, changePct: prev ? Math.round((price / prev - 1) * 1000) / 10 : null });
+      out.set(s, {
+        price, changePct: prev ? Math.round((price / prev - 1) * 1000) / 10 : null,
+        dailyDollars: busiestDay(full?.[s]) || busiestDay(iex?.[s]) / IEX_SHARE,
+      });
     }
   }
   return out;

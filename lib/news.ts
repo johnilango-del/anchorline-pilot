@@ -1,7 +1,8 @@
 import * as alpaca from "./alpaca";
-import { MAX_CANDIDATES, MAX_SEC_CANDIDATES, MIN_PRICE, safeError } from "./config";
+import { MAX_CANDIDATES, MAX_SEC_CANDIDATES, MIN_DAILY_DOLLARS, MIN_PRICE, NEWS_HOURS, safeError } from "./config";
 import { getFilings, plain } from "./edgar";
 import { mapLimit } from "./http";
+import { isFund, scoreStory, type Scored } from "./score";
 import { sourceBlocked, symbolBlocked, SYMBOL_PATTERN } from "./rules";
 import type { Candidate, NewsItem, Rules } from "./types";
 
@@ -20,13 +21,16 @@ export function toItems(articles: alpaca.Article[]): NewsItem[] {
 }
 
 export async function gatherCandidates(o: {
-  since: Date; now: Date; today: string; rules: Rules;
-  excludeSymbols: Set<string>; usedUrls: Set<string>; trust: (source: string) => number;
-}): Promise<{ candidates: Candidate[]; found: number; warnings: string[] }> {
+  now: Date; today: string; rules: Rules;
+  excludeSymbols: Set<string>; usedUrls: Set<string>;
+  /** When each stock was last bought: only newer stories count for it. */
+  boughtAt?: Map<string, string>;
+}): Promise<{ candidates: Candidate[]; found: number; withEvent: number; warnings: string[] }> {
+  const since = new Date(o.now.getTime() - NEWS_HOURS * 3600_000);
   const warnings: string[] = [];
   const [news, filings] = await Promise.allSettled([
-    alpaca.getNews(o.since, o.now).then(toItems),
-    getFilings(o.since, MAX_SEC_CANDIDATES * 2),
+    alpaca.getNews(since, o.now).then(toItems),
+    getFilings(since, MAX_SEC_CANDIDATES * 2),
   ]);
   if (filings.status === "rejected") {
     warnings.push(`SEC filings were unavailable (${safeError(filings.reason)}); used Alpaca news only.`);
@@ -36,36 +40,40 @@ export async function gatherCandidates(o: {
     warnings.push(`Alpaca news was unavailable (${safeError(news.reason)}); used SEC filings only.`);
   }
   const ok = (i: NewsItem) =>
-    new Date(i.published_at) >= o.since && !o.excludeSymbols.has(i.symbol) && !o.usedUrls.has(i.url) &&
+    new Date(i.published_at) >= since &&
+    !(o.boughtAt?.has(i.symbol) && new Date(i.published_at) <= new Date(o.boughtAt.get(i.symbol)!)) && !o.excludeSymbols.has(i.symbol) && !o.usedUrls.has(i.url) &&
     !symbolBlocked(i.symbol, o.rules) && !sourceBlocked(i.source, o.rules);
 
-  const newsItems = news.status === "fulfilled" ? news.value.filter(ok) : [];
-  const secItems = filings.status === "fulfilled" ? filings.value.filter(ok) : [];
-  const newest = (a: NewsItem, b: NewsItem) => new Date(b.published_at).getTime() - new Date(a.published_at).getTime();
+  const items = [news, filings].flatMap((r) => (r.status === "fulfilled" ? r.value.filter(ok) : []));
+  const scored = items.map((i) => ({ ...i, ...scoreStory(i, o.now) }));
+  type Story = NewsItem & Scored;
+  const best = (a: Story, b: Story) => b.score - a.score || new Date(b.published_at).getTime() - new Date(a.published_at).getTime();
 
-  // One story per stock; a story with a summary beats a bare headline.
-  const bySymbol = new Map<string, NewsItem>();
-  for (const i of [...newsItems].sort((a, b) => Number(!!b.summary) - Number(!!a.summary) || newest(a, b))) {
-    if (!bySymbol.has(i.symbol)) bySymbol.set(i.symbol, i);
-  }
-  const all = [...bySymbol.values(), ...secItems.filter((i) => !bySymbol.has(i.symbol))];
-  if (!all.length) return { candidates: [], found: 0, warnings };
+  // One story per stock: the one with the clearest event.
+  const bySymbol = new Map<string, Story>();
+  for (const i of scored.sort(best)) if (!bySymbol.has(i.symbol)) bySymbol.set(i.symbol, i);
+  const all = [...bySymbol.values()];
+  if (!all.length) return { candidates: [], found: 0, withEvent: 0, warnings };
 
   const prices = await alpaca.getPrices(all.map((i) => i.symbol), o.today);
-  const priced = all.filter((i) => (prices.get(i.symbol)?.price ?? 0) >= MIN_PRICE);
-  const order = (a: NewsItem, b: NewsItem) => o.trust(b.source) - o.trust(a.source) || newest(a, b);
-  const isSec = (i: NewsItem) => i.source === "SEC EDGAR";
-  const sec = priced.filter(isSec).sort(order).slice(0, MAX_SEC_CANDIDATES);
-
-  // Ask Alpaca about a few more than needed, since some will not be tradable.
-  const shortlist = [...sec, ...priced.filter((i) => !isSec(i)).sort(order)].slice(0, MAX_CANDIDATES + 15);
-  const tradable = await mapLimit(shortlist, 6, async (i) => {
+  let sec = 0;
+  const shortlist = all
+    .filter((i) => {
+      const p = prices.get(i.symbol);
+      return !!p && p.price >= MIN_PRICE && p.dailyDollars >= MIN_DAILY_DOLLARS;
+    })
+    // Stories without a clear event are only used if they are at least not market chatter.
+    .filter((i) => i.event !== null || i.score >= 0)
+    .filter((i) => i.source !== "SEC EDGAR" || ++sec <= MAX_SEC_CANDIDATES)
+    // Ask Alpaca about some extra, since funds and untradable stocks will drop out.
+    .slice(0, MAX_CANDIDATES + 30);
+  const usable = await mapLimit(shortlist, 6, async (i) => {
     const a = await alpaca.getAsset(i.symbol).catch(() => null);
-    return !!a && a.class === "us_equity" && a.status === "active" && a.tradable && a.exchange !== "OTC";
+    return !!a && a.class === "us_equity" && a.status === "active" && a.tradable && a.exchange !== "OTC" && !isFund(a.name ?? "");
   });
-  const candidates = shortlist.filter((_, n) => tradable[n]).slice(0, MAX_CANDIDATES).map((i, n) => {
+  const candidates = shortlist.filter((_, n) => usable[n]).slice(0, MAX_CANDIDATES).map(({ score: _score, ...i }, n) => {
     const p = prices.get(i.symbol)!;
     return { ...i, id: `c${n + 1}`, price: p.price, change_pct: p.changePct };
   });
-  return { candidates, found: all.length, warnings };
+  return { candidates, found: all.length, withEvent: candidates.filter((c) => c.event).length, warnings };
 }

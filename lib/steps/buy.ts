@@ -1,7 +1,7 @@
 import * as alpaca from "../alpaca";
-import { PRICE_CUSHION_OPEN, PRICE_CUSHION_PREOPEN, safeError, TRUST } from "../config";
+import { MIN_CONFIDENCE, PRICE_CUSHION_OPEN, PRICE_CUSHION_PREOPEN, safeError, TRUST } from "../config";
 import { activeTrades, currentRules, db, must, trustScores, updateTrade } from "../db";
-import { brokenInstructions, decide, rank } from "../decide";
+import { brokenInstructions, decide, rank, topRejected } from "../decide";
 import { gatherCandidates } from "../news";
 import { checkBuy } from "../rules";
 import type { RunContext, Trade } from "../types";
@@ -9,13 +9,6 @@ import { reconcile } from "./reconcile";
 import { isFinalSale } from "./sell";
 
 const HOUR = 3600_000;
-
-/** News since the last run; at least 5 hours back (so a test run does not use up the news), at most 24. */
-export function newsStart(lastUntil: string | null, now: Date): Date {
-  const t = now.getTime();
-  const last = lastUntil ? new Date(lastUntil).getTime() : t - 18 * HOUR;
-  return new Date(Math.max(t - 24 * HOUR, Math.min(last, t - 5 * HOUR)));
-}
 
 const total = (xs: { value: number }[]) => xs.reduce((a, x) => a + x.value, 0);
 
@@ -42,9 +35,6 @@ export async function buyStep(ctx: RunContext, marketOpen: boolean): Promise<voi
   if (startAccount.blocked) throw new Error("Alpaca has blocked trading on this account");
 
   const now = ctx.now();
-  const lastRun = await must(
-    db().from("runs").select("news_until").not("news_until", "is", null).order("id", { ascending: false }).limit(1),
-  );
   const recent = (await must(
     db().from("trades").select("*").gte("created_at", new Date(now.getTime() - 5 * 24 * HOUR).toISOString()),
   )) as Trade[];
@@ -61,14 +51,14 @@ export async function buyStep(ctx: RunContext, marketOpen: boolean): Promise<voi
   const scores = await trustScores();
   const trust = (s: string) => scores.get(s)?.trust_score ?? TRUST.start;
 
-  const { candidates, found, warnings } = await gatherCandidates({
-    since: newsStart(lastRun[0]?.news_until ?? null, now), now, today: ctx.today, rules,
-    excludeSymbols, usedUrls: new Set(recent.map((t) => t.news_url)), trust,
+  const boughtAt = new Map(recent.sort((a, b) => a.id - b.id).map((t) => [t.symbol, t.created_at]));
+  const { candidates, found, withEvent, warnings } = await gatherCandidates({
+    now, today: ctx.today, rules, excludeSymbols, usedUrls: new Set(recent.map((t) => t.news_url)), boughtAt,
   });
-  ctx.notes.push(...warnings, `Found news on ${found} stocks; ${candidates.length} went to the AI.`);
+  ctx.notes.push(...warnings, `Found news on ${found} stocks; the best ${candidates.length} went to the AI, ${withEvent} of them with a clear company event.`);
   if (!candidates.length) {
     ctx.newsUntil = now.toISOString();
-    return quiet("no usable company news was found since the last run.");
+    return quiet("no usable company news was found in the last 24 hours.");
   }
 
   const instructions = rules.instructions.filter((i) => i.applies_to !== "sell");
@@ -80,6 +70,7 @@ export async function buyStep(ctx: RunContext, marketOpen: boolean): Promise<voi
   ctx.instructionSkips = [...broken.values()];
   if (broken.size) ctx.notes.push(`Skipped because of Karthik's instructions: ${ctx.instructionSkips.map((s) => s.symbol).join(", ")}.`);
   const picks = rank(decisions, candidates, trust, broken);
+  ctx.notes.push(`The AI found ${picks.length} worth buying (confidence of at least ${MIN_CONFIDENCE}).`, ...topRejected(decisions, candidates, picks));
   ctx.newsUntil = now.toISOString();
   if (!picks.length) return quiet(broken.size ? "no news met the bar and Karthik's instructions." : "no news met the bar.");
 

@@ -22,6 +22,11 @@ export const TARGET_POSITION_PCT = 8;
 export const MIN_PRICE = 5;
 export const MAX_CANDIDATES = 40;
 export const MAX_SEC_CANDIDATES = 12;
+export const NEWS_HOURS = 24;
+/** Below this much trading a day (in dollars), a stock counts as too small or hard to trade. */
+export const MIN_DAILY_DOLLARS = 10_000_000;
+/** The AI must be at least this confident before a stock can be bought. */
+export const MIN_CONFIDENCE = 0.6;
 
 /** Prices can move before an order fills, so limits are checked against a slightly higher price. */
 export const PRICE_CUSHION_OPEN = 1.02;

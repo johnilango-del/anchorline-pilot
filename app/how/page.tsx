@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Section } from "@/components/ui";
-import { MAX_CANDIDATES, MIN_PRICE, TARGET_POSITION_PCT, TRUST } from "@/lib/config";
+import { MAX_CANDIDATES, MIN_CONFIDENCE, MIN_DAILY_DOLLARS, MIN_PRICE, NEWS_HOURS, TARGET_POSITION_PCT, TRUST } from "@/lib/config";
 import { getRules, load } from "@/lib/data";
 import { DEFAULT_RULES } from "@/lib/rules";
 
@@ -19,16 +19,22 @@ export default async function How() {
 
       <Section title="Finding news">
         <p>
-          At each run the system collects company news published since the last one, from Alpaca’s news service and from official
-          filings with the US regulator (the SEC). It drops round-up articles that name many companies, stocks it already holds,
-          stocks under ${MIN_PRICE}, and anything that cannot be traded or has been blocked. Up to {MAX_CANDIDATES} stories go to the AI.
+          At each run the system collects company news from the last {NEWS_HOURS} hours, from Alpaca’s news service and from official
+          filings with the US regulator (the SEC). It puts clear company events first: results against estimates, changed guidance,
+          regulatory decisions, mergers, big contracts and analyst upgrades. Market commentary goes last.
+        </p>
+        <p>
+          It drops round-up articles that name many companies, stocks it already holds, funds, stocks under ${MIN_PRICE}, stocks with
+          little trading (under ${MIN_DAILY_DOLLARS / 1e6} million a day), and anything that cannot be traded or has been blocked. The
+          best {MAX_CANDIDATES} at most go to the AI.
         </p>
       </Section>
 
       <Section title="Choosing and scoring">
         <p>
-          For each story the AI answers buy or skip, says how confident it is from 0 to 1, and gives its reason in plain words. It is
-          told to skip news that is vague, old, rumour or opinion, and news the price has already reacted to. It must also skip
+          The AI compares the stories, ranks them, and gives each a confidence from 0 to 1 with its reason in plain words. Only
+          stocks with a confidence of at least {MIN_CONFIDENCE} can be bought. Vague, old or rumoured news scores low, and so does news the
+          price has already fully reacted to. The AI aims for 4 to 6 purchases when the news supports it. It must also skip
           any stock that breaks one of <Link href="/rules">Karthik’s standing instructions</Link>.
         </p>
         <p>Each “buy” then gets a score: the AI’s confidence multiplied by the trust score of the news source. The highest scores come first.</p>
@@ -42,7 +48,10 @@ export default async function How() {
             </tbody>
           </table>
         </div>
-        <p>A run that buys nothing is a good result when no news is good enough.</p>
+        <p>
+          A run that buys nothing is a good result when no news is good enough. The best candidates that were turned down, and why, are
+          listed for each run on <Link href="/health">System health</Link>.
+        </p>
       </Section>
 
       <Section title="The hard limits">

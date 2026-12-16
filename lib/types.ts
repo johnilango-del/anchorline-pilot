@@ -139,6 +139,7 @@ export interface Candidate extends NewsItem {
   id: string;
   price: number;
   change_pct: number | null;
+  event: string | null;
 }
 
 /** Everything one run needs to know, passed from step to step. */

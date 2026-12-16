@@ -8,7 +8,7 @@ import { parseMail } from "../lib/mail";
 import { checkBuy, DEFAULT_RULES, nextTrust, type BuyCheck } from "../lib/rules";
 import { runPilot } from "../lib/run";
 import { readLive, schedule } from "../lib/live";
-import { newsStart } from "../lib/steps/buy";
+import { isFund, scoreStory } from "../lib/score";
 import type { InMail } from "../lib/types";
 import { FakeMail, GOOD_AUTH, makeDb, setEnv, World } from "./fakes";
 
@@ -60,15 +60,6 @@ test("trust scores stay between 0.1 and 1.0", () => {
   assert.equal(nextTrust(0.98, 1), 1);
   assert.equal(nextTrust(0.15, -1), 0.1);
   assert.equal(nextTrust(0.5, 0), 0.5);
-});
-
-test("news window: normally since last run, never under 5 or over 24 hours", () => {
-  const now = new Date("2026-12-17T19:00:00Z");
-  const h = (d: Date) => (now.getTime() - d.getTime()) / 3600_000;
-  assert.equal(h(newsStart("2026-12-17T13:00:00Z", now)), 6);
-  assert.equal(h(newsStart("2026-12-17T18:50:00Z", now)), 5);
-  assert.equal(h(newsStart("2026-12-10T18:50:00Z", now)), 24);
-  assert.equal(h(newsStart(null, now)), 18);
 });
 
 test("email sender check cannot be fooled", () => {
@@ -473,4 +464,58 @@ test("an email whose change was saved before a failure is confirmed, not reporte
   assert.equal((await database.all("emails"))[0].status, "applied");
   assert.equal((await database.all("rules")).length, 2, "not applied twice");
   assert.match(mail.sent[0].text, /Done\. These rule changes are in force/);
+});
+
+test("story picking: clear company events come before chatter", () => {
+  const now = new Date("2026-12-17T19:00:00Z");
+  const s = (headline: string, summary = "") => scoreStory({ symbol: "A", headline, summary, source: "Benzinga", url: "https://x.com", published_at: "2026-12-17T13:00:00Z" }, now);
+  const events: [string, string][] = [
+    ["Acme Q3 Adj. EPS $1.20 Beats $1.05 Estimate, Sales $1.200B Beat $1.100B Estimate", "earnings beat"],
+    ["Acme Raises FY2026 Adj EPS Guidance from $4.10-$4.20 to $4.40-$4.50 vs $4.25 Est", "raised guidance"],
+    ["Acme Says FDA Approved Its Treatment For Severe Asthma", "regulatory approval"],
+    ["Acme To Be Acquired By Bolt For $45 Per Share In Cash", "merger or acquisition"],
+    ["Acme Awarded $310M Contract By US Navy", "contract win"],
+    ["Morgan Stanley Upgrades Acme to Overweight, Raises Price Target to $120", "analyst upgrade"],
+    ["Acme Announces Phase 3 Trial Met Primary Endpoint", "successful trial"],
+    ["Acme Q3 EPS $0.80 Misses $1.05 Estimate", "earnings miss"],
+    ["Acme Cuts FY2026 Sales Guidance", "cut guidance"],
+  ];
+  for (const [h, e] of events) assert.equal(s(h).event, e, h);
+  const chatter = [
+    "12 Health Care Stocks Moving In Thursday's Pre-Market Session",
+    "Acme Unusual Options Activity For December 17",
+    "How To Earn $500 A Month From Acme Stock Ahead Of Q3 Earnings",
+    "If You Invested $1000 In This Stock 10 Years Ago",
+    "What Analysts Are Saying About Acme Stock", "Peering Into Acme's Recent Short Interest",
+  ];
+  const weakestGood = Math.min(...events.slice(0, 7).map(([h]) => s(h).score));
+  for (const h of chatter) assert.ok(s(h).score < 0, h);
+  assert.ok(s("Acme Q3 EPS $0.80 Misses $1.05 Estimate").score < weakestGood, "bad news ranks below good news");
+  assert.equal(s("Acme Shares Are Trading Higher: What's Going On?", "The company reported better-than-expected quarterly earnings.").event, "earnings beat");
+  assert.ok(isFund("SPDR S&P 500 ETF Trust") && isFund("ProShares UltraPro QQQ") && isFund("Acme Acquisition Corp. Class A"));
+  assert.ok(!isFund("Apple Inc. Common Stock") && !isFund("Northern Trust Corporation") && !isFund("Realty Income Corporation") && !isFund("Energy Transfer LP Common Units"));
+});
+
+test("a run buys the best ideas from 0.6 confidence up and records the top 5 rejections", async () => {
+  const { w, database, run } = await setup();
+  const names = "A B C D E F G H I J K L TINY FUND".split(" ");
+  stocks(w, names.join(" ")); w.illiquid.add("TINY"); w.names.FUND = "Big Index ETF";
+  w.go("2026-12-17T19:20:00Z"); w.news = names.map((s) => w.article(s));
+  const confidence: Record<string, number> = { A: 0.9, B: 0.8, C: 0.7, D: 0.6, E: 0.59, F: 0.55, G: 0.5, H: 0.4, I: 0.3, J: 0.2, K: 0.1, L: 0.05 };
+  let asked: string[] = [];
+  w.gemini = (_k, input) => {
+    const items = JSON.parse(input.slice(input.indexOf("[{"))) as { id: string; symbol: string; news_url: string }[];
+    asked = items.map((i) => i.symbol);
+    return { decisions: items.map((i) => ({
+      id: i.id, symbol: i.symbol, news_url: i.news_url, rank: 1, broken_instruction_id: null, max_dollars: null,
+      decision: confidence[i.symbol] >= 0.55 ? "buy" : "skip", confidence: confidence[i.symbol], reason: `${i.symbol} reason that is long enough.` })) };
+  };
+  const r = await run("midnight", "2026-12-17T19:20:00Z");
+  assert.deepEqual(r.errors, []);
+  assert.ok(!asked.includes("TINY") && !asked.includes("FUND"));
+  assert.deepEqual(w.orders.map((o) => o.symbol), ["A", "B", "C", "D"], "0.6 is bought, 0.59 is not");
+  const notes = (await database.all("runs"))[0].notes as string[];
+  const rejected = notes.filter((n) => n.startsWith("Rejected "));
+  assert.deepEqual(rejected.map((n) => n.split(" ")[1]), ["E", "F", "G", "H", "I"]);
+  assert.match(rejected[0], /confidence 0\.59\): E reason that is long enough\. Story: "E wins contract 1"/);
 });

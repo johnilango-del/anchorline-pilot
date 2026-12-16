@@ -113,6 +113,8 @@ export class World {
   prices: Record<string, number> = {};
   held: Record<string, { qty: number; avg: number }> = {};
   orders: FakeOrder[] = [];
+  illiquid = new Set<string>();
+  names: Record<string, string> = {};
   news: object[] = [];
   geminiCalls: string[] = [];
   geminiOrders: string[] = [];
@@ -165,7 +167,7 @@ export class World {
   buyAll() {
     this.gemini = (_kind, input) => ({
       decisions: JSON.parse(input.slice(input.indexOf("[{"))).map((c: Row) => ({
-        id: c.id, symbol: c.symbol, news_url: c.news_url, decision: "buy", confidence: 0.8,
+        id: c.id, symbol: c.symbol, rank: 1, news_url: c.news_url, decision: "buy", confidence: 0.8,
         reason: `${c.symbol} signed a large confirmed contract, which should lift its sales this year.`,
       })),
     });
@@ -198,7 +200,7 @@ export class World {
       const symbols = url.searchParams.get("symbols")!.split(",").filter((s) => this.prices[s]);
       return json(Object.fromEntries(symbols.map((s) => [s, {
         latestTrade: { p: this.prices[s], t: this.now.toISOString() },
-        dailyBar: { c: this.prices[s], t: "2026-12-15T05:00:00Z" },
+        dailyBar: { c: this.prices[s], t: "2026-12-15T05:00:00Z", v: this.illiquid.has(s) ? 1000 : 1_000_000 },
       }])));
     }
     if (url.host !== "paper-api.alpaca.markets") throw new Error(`TEST: unexpected address ${url.href}`);
@@ -224,7 +226,7 @@ export class World {
       }));
     }
     if (p.startsWith("/v2/assets/")) {
-      return json({ class: "us_equity", exchange: "NASDAQ", status: "active", tradable: !p.endsWith("/HALT") });
+      return json({ name: this.names[p.split("/").pop()!] ?? "Some Company Inc", class: "us_equity", exchange: "NASDAQ", status: "active", tradable: !p.endsWith("/HALT") });
     }
     if (p === "/v2/orders" && method === "GET") return json(this.orders.filter((o) => o.status === "new"));
     if (p === "/v2/orders" && method === "POST") {
